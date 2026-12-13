@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WebGIS Demo - Giám sát điểm quan trắc</title>
+<meta name="claude:search" content="Bản đồ WebGIS minh họa để giám sát các điểm quan trắc và phân vùng quản lý, xây bằng Leaflet. Người dùng bấm vào điểm hoặc vùng để xem thông tin, lọc theo trạng thái, tìm theo tên và bật tắt các lớp. Bố cục gồm thanh bên với số liệu thống kê và bản đồ lớn. Thuộc dạng web map, bản đồ tương tác, dashboard GIS.">
+
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+  #app { display: flex; height: 100%; }
+  #sidebar { width: 300px; padding: 14px; box-sizing: border-box; overflow-y: auto; background: #f6f7f5; border-right: 1px solid #ddd; }
+  #map { flex: 1; }
+  h1 { font-size: 18px; margin: 0 0 8px; }
+  .note { font-size: 12px; color: #666; margin-bottom: 12px; }
+  .stat { background: #fff; border: 1px solid #e2e2e2; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
+  .stat b { font-size: 20px; display: block; }
+  label { font-size: 13px; display: block; margin: 10px 0 4px; }
+  select, input { width: 100%; padding: 6px; box-sizing: border-box; }
+  ul { list-style: none; padding: 0; margin: 8px 0; }
+  li { padding: 6px 8px; margin-bottom: 4px; background: #fff; border: 1px solid #e2e2e2; border-radius: 4px; cursor: pointer; font-size: 13px; }
+  li:hover { background: #eef5ea; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+  .legend { background: #fff; padding: 8px 10px; border-radius: 6px; font-size: 12px; line-height: 1.7; box-shadow: 0 1px 4px rgba(0,0,0,.2); }
+  @media (max-width: 700px) { #app { flex-direction: column; } #sidebar { width: 100%; height: 40%; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="sidebar">
+    <h1>WebGIS giám sát</h1>
+    <div class="note">Dữ liệu minh họa (giả lập). Bấm vào điểm hoặc vùng trên bản đồ để xem thông tin.</div>
+    <div class="stat">Tổng số điểm quan trắc<b id="total">0</b></div>
+    <div class="stat">Điểm đang cảnh báo<b id="alerts" style="color:#c0392b">0</b></div>
+    <label for="filter">Lọc theo trạng thái</label>
+    <select id="filter">
+      <option value="all">Tất cả</option>
+      <option value="Bình thường">Bình thường</option>
+      <option value="Cảnh báo">Cảnh báo</option>
+    </select>
+    <label for="search">Tìm theo tên</label>
+    <input id="search" placeholder="Nhập tên điểm...">
+    <ul id="list"></ul>
+    <div id="tilenote" class="note" style="display:none;margin-top:12px">Bản đồ nền (đường phố/vệ tinh) không tải được ở trang này vì trang chặn ảnh từ máy chủ ngoài. Khi bạn đưa file lên hosting riêng (GitHub Pages, Netlify…), bản đồ nền sẽ hiển thị bình thường.</div>
+  </div>
+  <div id="map"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// ===== 1. Bản đồ nền =====
+const map = L.map('map').setView([20.30, 105.62], 11);
+
+const osm = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+const satellite = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+  maxZoom: 19, attribution: 'Tiles &copy; Esri'
+});
+
+[osm, satellite].forEach(t => t.on('tileerror', () => {
+  document.getElementById('tilenote').style.display = 'block';
+}));
+
+// ===== 2. Dữ liệu vùng (GeoJSON polygon) - giả lập =====
+const zones = {
+  type: 'FeatureCollection',
+  features: [
+    { type: 'Feature', properties: { ten: 'Phân khu bảo vệ nghiêm ngặt', dientich_ha: 12500, loai: 'core' },
+      geometry: { type: 'Polygon', coordinates: [[[105.55,20.38],[105.68,20.38],[105.70,20.28],[105.60,20.24],[105.53,20.30],[105.55,20.38]]] } },
+    { type: 'Feature', properties: { ten: 'Vùng đệm', dientich_ha: 8300, loai: 'buffer' },
+      geometry: { type: 'Polygon', coordinates: [[[105.70,20.28],[105.76,20.25],[105.72,20.18],[105.62,20.19],[105.60,20.24],[105.70,20.28]]] } }
+  ]
+};
+
+const zoneLayer = L.geoJSON(zones, {
+  style: f => ({
+    color: f.properties.loai === 'core' ? '#1e7b34' : '#c9a227',
+    weight: 2, fillOpacity: 0.15
+  }),
+  onEachFeature: (f, layer) => layer.bindPopup(
+    `<b>${f.properties.ten}</b><br>Diện tích: ${f.properties.dientich_ha.toLocaleString('vi-VN')} ha`)
+}).addTo(map);
+
+// ===== 3. Dữ liệu điểm quan trắc (GeoJSON point) - giả lập =====
+const stations = {
+  type: 'FeatureCollection',
+  features: [
+    ['QT-01','Trạm Bống',105.600,20.340,'Bình thường',26.1,82],
+    ['QT-02','Suối Ngang',105.640,20.310,'Cảnh báo',34.8,41],
+    ['QT-03','Đỉnh Mây Bạc',105.580,20.290,'Bình thường',22.4,88],
+    ['QT-04','Khe Cát',105.665,20.355,'Bình thường',25.0,79],
+    ['QT-05','Bản Đốc',105.710,20.240,'Cảnh báo',35.6,38],
+    ['QT-06','Thung Lá',105.680,20.210,'Bình thường',27.3,70],
+    ['QT-07','Hang Dơi',105.560,20.335,'Bình thường',23.8,85]
+  ].map(([ma,ten,lng,lat,trangthai,nhietdo,doam]) => ({
+    type: 'Feature',
+    properties: { ma, ten, trangthai, nhietdo, doam },
+    geometry: { type: 'Point', coordinates: [lng, lat] }
+  }))
+};
+
+const colorOf = s => s === 'Cảnh báo' ? '#c0392b' : '#2471a3';
+let stationLayer;
+const markers = {};
+
+function popupHtml(p) {
+  return `<b>${p.ma} – ${p.ten}</b><br>
+    Trạng thái: <b style="color:${colorOf(p.trangthai)}">${p.trangthai}</b><br>
+    Nhiệt độ: ${p.nhietdo} °C<br>Độ ẩm: ${p.doam} %`;
+}
+
+function render() {
+  const status = document.getElementById('filter').value;
+  const q = document.getElementById('search').value.trim().toLowerCase();
+  const visible = stations.features.filter(f =>
+    (status === 'all' || f.properties.trangthai === status) &&
+    f.properties.ten.toLowerCase().includes(q));
+
+  if (stationLayer) map.removeLayer(stationLayer);
+  stationLayer = L.geoJSON({ type: 'FeatureCollection', features: visible }, {
+    pointToLayer: (f, latlng) => L.circleMarker(latlng, {
+      radius: 8, color: '#fff', weight: 2,
+      fillColor: colorOf(f.properties.trangthai), fillOpacity: 0.95
+    }),
+    onEachFeature: (f, layer) => { layer.bindPopup(popupHtml(f.properties)); markers[f.properties.ma] = layer; }
+  }).addTo(map);
+
+  document.getElementById('total').textContent = stations.features.length;
+  document.getElementById('alerts').textContent =
+    stations.features.filter(f => f.properties.trangthai === 'Cảnh báo').length;
+
+  const list = document.getElementById('list');
+  list.innerHTML = '';
+  visible.forEach(f => {
+    const li = document.createElement('li');
+    li.innerHTML = `<span class="dot" style="background:${colorOf(f.properties.trangthai)}"></span>${f.properties.ma} – ${f.properties.ten}`;
+    li.onclick = () => {
+      const [lng, lat] = f.geometry.coordinates;
+      map.setView([lat, lng], 13);
+      markers[f.properties.ma].openPopup();
+    };
+    list.appendChild(li);
+  });
+}
+
+document.getElementById('filter').onchange = render;
+document.getElementById('search').oninput = render;
+render();
+
+// ===== 4. Điều khiển lớp, thước tỷ lệ, chú giải =====
+L.control.layers(
+  { 'Bản đồ đường phố': osm, 'Ảnh vệ tinh': satellite },
+  { 'Phân vùng quản lý': zoneLayer },
+  { collapsed: false }
+).addTo(map);
+
+L.control.scale({ imperial: false }).addTo(map);
+
+const legend = L.control({ position: 'bottomright' });
+legend.onAdd = () => {
+  const div = L.DomUtil.create('div', 'legend');
+  div.innerHTML = `
+    <span class="dot" style="background:#2471a3"></span>Bình thường<br>
+    <span class="dot" style="background:#c0392b"></span>Cảnh báo<br>
+    <span class="dot" style="background:#1e7b34;border-radius:0"></span>Vùng lõi<br>
+    <span class="dot" style="background:#c9a227;border-radius:0"></span>Vùng đệm`;
+  return div;
+};
+legend.addTo(map);
+
+// ===== 5. Click bản đồ để lấy tọa độ =====
+map.on('click', e => {
+  if (e.originalEvent.target.closest('.leaflet-interactive')) return;
+  L.popup().setLatLng(e.latlng)
+    .setContent(`Tọa độ: ${e.latlng.lat.toFixed(5)}, ${e.latlng.lng.toFixed(5)}`)
+    .openOn(map);
+});
+</script>
+</body>
+</html>
